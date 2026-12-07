@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         WME LaneTools
 // @namespace    https://github.com/SkiDooGuy/WME-LaneTools
-// @version      2026.11.22.001
+// @version      2026.12.07.001
 // @description  Adds highlights and tools to WME to supplement the lanes feature
 // @author       SkiDooGuy, Click Saver by HBiede, Heuristics by kndcajun, assistance by jm6087
 // @updateURL    https://update.greasyfork.org/scripts/537219/WME%20LaneTools.meta.js
@@ -102,7 +102,7 @@ function ltInit() {
     const FORUM_LINK = "https://www.waze.com/discuss/t/script-wme-lanetools/53136";
     const LT_UPDATE_NOTES = `NEW:<br>
 UPDATES:<br>
-    - Support for Async SDK<br>
+    - Fix heuristic highlight<br>
 KNOWN ISSUE:<br>
     - Issues with Display of the U Turn.
 TODO:<br>
@@ -248,6 +248,7 @@ TODO:<br>
     let MAX_STRAIGHT_TO_CONSIDER; // Don't even consider straight angles inside of this tolerance
     let MAX_STRAIGHT_DIF; // IN TESTING;  updated 2020-09
     let lt_scanArea_recursive = 0;
+    let highlightScanGeneration = 0;
     let LtSettings;
     let strings;
     // let _turnInfo = [];
@@ -2196,6 +2197,7 @@ TODO:<br>
         // W.model.actionManager.add(mAction);
     }
     function removeHighlights() {
+        highlightScanGeneration++;
         sdk.Map.removeAllFeaturesFromLayer({ layerName: LTHighlightLayer.name });
         sdk.Map.removeAllFeaturesFromLayer({ layerName: LTNamesLayer.name });
     }
@@ -2485,6 +2487,7 @@ TODO:<br>
     }
     // Check all given segments for heuristics qualification
     function scanSegments(segments, selectedSegsOverride = false) {
+        const scanGeneration = highlightScanGeneration;
         const heurChecks = LtSettings.LaneHeuristicsChecks ?? false;
         const heurScan_PosHighlight = heurChecks && (LtSettings.LaneHeurPosHighlight ?? false);
         const heurScan_NegHighlight = heurChecks && (LtSettings.LaneHeurNegHighlight ?? false);
@@ -2563,7 +2566,7 @@ TODO:<br>
                 // 1/1/21: Only check for heuristics on segments <50m. IMPORTANT because now we're checking segments regardless of lanes
                 if (heurChecks && segLength <= MAX_LEN_HEUR) {
                     // Check Heuristics regardless of heurChecks, because we want to report Errors even if Heur highlights are off
-                    heurCand = isHeuristicsCandidate(seg, node, nodeSegs, oppNode, laneCount, segLength, entrySegRef);
+                    heurCand = await isHeuristicsCandidate(seg, node, nodeSegs, oppNode, laneCount, segLength, entrySegRef);
                     if (heurCand === HeuristicsCandidate.ERROR) {
                         // fwdHeurCand = HeuristicsCandidate.NONE;
                         badLn = true;
@@ -2575,6 +2578,9 @@ TODO:<br>
                         entrySeg = { ...entrySegRef };
                     }
                 }
+            }
+            if (scanGeneration !== highlightScanGeneration) {
+                return tryRedo;
             }
             // HIGHLIGHTS
             if (!selectedSegsOverride) {
@@ -2606,7 +2612,10 @@ TODO:<br>
                     if (entrySeg && segments.findIndex((element) => element.id === entrySeg.seg) > -1) {
                         const nodeColor = heurCand === HeuristicsCandidate.PASS ? LtSettings.NodeColor : LtSettings.HeurFailColor;
                         highlightSegment(seg.geometry.coordinates, direction, false, false, 0, 0, false, csMode, badLn, heurCand, true);
-                        const eSeg = sdk.DataModel.Segments.getById({ segmentId: entrySeg.seg });
+                        const eSeg = await getSegObj(entrySeg.seg);
+                        if (scanGeneration !== highlightScanGeneration) {
+                            return tryRedo;
+                        }
                         if (eSeg) {
                             highlightSegment(eSeg?.geometry.coordinates, entrySeg.direction, false, false, 0, 0, false, 0, false, heurCand, true);
                         }
@@ -2929,7 +2938,7 @@ TODO:<br>
         const segBeginAzm = lt_getBearing(curNodeEntry.id, segCandidate);
         let out1TargetAngle = -90.0; // For right-hand side of the road countries  (right-turn)
         let out2TargetAngle = 90.0; // (left-turn)
-        const segAddress = sdk.DataModel.Segments.getAddress({ segmentId: segCandidate.id });
+        const segAddress = await sdk.DataModel.Segments.getAddress({ segmentId: segCandidate.id });
         if (segAddress.street === null) {
             lt_log(`Unable to process Heuristics on Segment: ${segCandidate.id} as it has no Primary Street Set`, VERBOSITY.DEBUG);
             return HeuristicsCandidate.NONE;
@@ -2949,7 +2958,7 @@ TODO:<br>
             } // ignore same segment as our original
             const is = await getSegObj(nodeEntrySegIds[ii]);
             // Check turn from this seg to candidate seg
-            if (is !== null && !lt_is_turn_allowed(is, curNodeEntry, segCandidate)) {
+            if (is !== null && !(await lt_is_turn_allowed(is, curNodeEntry, segCandidate))) {
                 continue;
             }
             const ia = lt_getBearing(curNodeEntry.id, is, true); // absolute math azimuth
@@ -2968,8 +2977,8 @@ TODO:<br>
             // const turnData = turnsThrough.getTurnData();
             // const turnsThrough = sdk.DataModel.Turns.getTurnsThroughNode({ nodeId: curNodeEntry.id });
             // let turnData = turnsThrough[tidx];
-            function getMatchingTurn(node, from, to) {
-                const turns = sdk.DataModel.Turns.getTurnsThroughNode({ nodeId: node.id });
+            async function getMatchingTurn(node, from, to) {
+                const turns = await sdk.DataModel.Turns.getTurnsThroughNode({ nodeId: node.id });
                 if (from !== null) {
                     for (let idx = 0; idx < turns.length; ++idx) {
                         if (turns[idx].fromSegmentId === from.id && turns[idx].toSegmentId === to.id)
@@ -2978,7 +2987,7 @@ TODO:<br>
                 }
                 return null;
             }
-            const turnData = getMatchingTurn(curNodeEntry, is, segCandidate);
+            const turnData = await getMatchingTurn(curNodeEntry, is, segCandidate);
             if (turnData === null || !turnData.lanes) {
                 lt_log(`Straight turn has no lanes:${nodeEntrySegIds[ii]} to ${segId}`, VERBOSITY.VERBOSE);
                 continue; // No lanes? Don't even think about it. (Not a candidate)
@@ -3032,7 +3041,7 @@ TODO:<br>
                 return seg;
             });
             // Check turn from candidate seg to this seg
-            if (!lt_is_turn_allowed(segCandidate, curNodeExit, os)) {
+            if (!(await lt_is_turn_allowed(segCandidate, curNodeExit, os))) {
                 continue;
             }
             const oa = lt_getBearing(curNodeExit.id, os); // absolute math azimuth
@@ -3252,8 +3261,8 @@ TODO:<br>
             turnAngle = turnAngle > 0 ? 180 - turnAngle : -180 - turnAngle;
             return turnAngle;
         }
-        function lt_is_turn_allowed(s_from, via_node, s_to) {
-            const turnsThrough = sdk.DataModel.Turns.getTurnsThroughNode({ nodeId: via_node.id });
+        async function lt_is_turn_allowed(s_from, via_node, s_to) {
+            const turnsThrough = await sdk.DataModel.Turns.getTurnsThroughNode({ nodeId: via_node.id });
             function isTurnAllowedBySegDirections(from, to) {
                 const result = {
                     allowedBySegDirections: false,
